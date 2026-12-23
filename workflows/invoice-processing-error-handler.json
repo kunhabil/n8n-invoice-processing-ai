@@ -1,0 +1,58 @@
+{
+  "name": "Invoice Processing Automation (Lean) – Error Handler",
+  "nodes": [
+    {
+      "id": "20b47ef6-2298-487f-9c19-86f8097634ef",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "1997a7cd-7c50-4aab-b7a9-b9d7b2e17d6a",
+      "name": "Email Error Alert",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        280,
+        300
+      ],
+      "parameters": {
+        "sendTo": "reviewer@yourcompany.com",
+        "subject": "=❌ {{ $json.workflow.name }} failed at {{ $json.execution.lastNodeExecuted }}",
+        "emailType": "text",
+        "message": "=Workflow: {{ $json.workflow.name }}\nFailed node: {{ $json.execution.lastNodeExecuted }}\nError: {{ $json.execution.error.message }}\nExecution: {{ $json.execution.url }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Gmail - PLACEHOLDER"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Email Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

@@ -1,0 +1,807 @@
+{
+  "name": "Invoice Processing Automation (Lean)",
+  "nodes": [
+    {
+      "id": "f426392e-2f29-40fe-a9f6-b13f815ece10",
+      "name": "Gmail Trigger",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyX",
+              "value": 5,
+              "unit": "minutes"
+            }
+          ]
+        },
+        "simple": false,
+        "filters": {
+          "q": "has:attachment filename:pdf -label:invoices-processed (subject:invoice OR subject:bill OR subject:receipt)"
+        },
+        "options": {
+          "downloadAttachments": true,
+          "dataPropertyAttachmentsPrefixName": "attachment_"
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Gmail - PLACEHOLDER"
+        }
+      }
+    },
+    {
+      "id": "887af311-fc81-4ffb-88dd-382d6fbdea6f",
+      "name": "Split Attachments",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// One item per PDF attachment, binary renamed to \"invoice\"\nconst out = [];\n$input.all().forEach((item, idx) => {\n  const j = item.json, bin = item.binary || {};\n  const keys = Object.keys(bin).filter(k => /^attachment_\\d+$/.test(k)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));\n  for (const k of keys) {\n    const f = bin[k];\n    if (!((f.mimeType || '').includes('pdf') || /\\.pdf$/i.test(f.fileName || ''))) continue;\n    out.push({\n      json: {\n        email_message_id: j.id,\n        sender_email: j.from?.value?.[0]?.address || j.from?.text || '',\n        subject: j.subject || '',\n        received_date: j.date ? new Date(j.date).toISOString() : new Date().toISOString(),\n        attachment_name: f.fileName || k + '.pdf'\n      },\n      binary: { invoice: f },\n      pairedItem: { item: idx }\n    });\n  }\n});\nreturn out;"
+      }
+    },
+    {
+      "id": "f6233af7-d6b4-49cb-b21b-3915e17cb0a2",
+      "name": "Analyze Document",
+      "type": "@n8n/n8n-nodes-langchain.anthropic",
+      "typeVersion": 1,
+      "position": [
+        520,
+        300
+      ],
+      "parameters": {
+        "resource": "document",
+        "operation": "analyze",
+        "modelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "claude-sonnet-4-5-20250929"
+        },
+        "text": "Extract this invoice into JSON only, no other text: vendor_name, vendor_email, invoice_number, invoice_date (YYYY-MM-DD), due_date (YYYY-MM-DD), currency, subtotal (number), tax (number), total_amount (number), line_items (array of {description, quantity, unit_price, amount}). Use null for any field not present. Never guess. If the document is not an invoice or is unreadable, return {\"unreadable\": true}.",
+        "inputType": "binary",
+        "binaryPropertyName": "invoice",
+        "simplify": true,
+        "options": {
+          "maxTokens": 2048
+        }
+      },
+      "credentials": {
+        "anthropicApi": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Anthropic - PLACEHOLDER"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "f2ae2057-0ace-498b-a4d2-397448f3c528",
+      "name": "Read Chart of Accounts",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        780,
+        300
+      ],
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Chart of Accounts"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Sheets - PLACEHOLDER"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "4db112f0-193b-4886-9130-8ca7d60ca5b7",
+      "name": "Read Invoice Log",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1040,
+        300
+      ],
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Invoice Log"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Sheets - PLACEHOLDER"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "75589af7-c2aa-4fba-b3ea-a3f267dfece8",
+      "name": "Categorize, Validate & Build Record",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1300,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// ===== Settings =====\nconst REVIEWER_EMAIL = 'reviewer@yourcompany.com';\nconst AMOUNT_THRESHOLD = 500000;\nconst DUPLICATE_WINDOW_DAYS = 90;\n// ====================\nconst split = $('Split Attachments').all();\nconst ai = $('Analyze Document').all();\nconst coa = $('Read Chart of Accounts').all().map(i => i.json).filter(r => r.Keyword);\nconst log = $('Read Invoice Log').all().map(i => i.json).filter(r => r['Invoice Number']);\n\nconst norm = s => String(s ?? '').toLowerCase().trim();\nconst num = v => (v === null || v === undefined || v === '' || isNaN(Number(v))) ? null : Number(v);\nconst textOf = j => {\n  if (!j) return '';\n  if (typeof j === 'string') return j;\n  if (Array.isArray(j.content)) return j.content.map(c => c.text || '').join('');\n  if (typeof j.content === 'string') return j.content;\n  return j.text ?? j.output ?? j.message?.content ?? JSON.stringify(j);\n};\nconst parse = raw => {\n  try {\n    let s = String(raw).replace(/```(?:json)?/gi, '').trim();\n    const a = s.indexOf('{'), b = s.lastIndexOf('}');\n    if (a === -1 || b === -1) return null;\n    return JSON.parse(s.slice(a, b + 1));\n  } catch (e) { return null; }\n};\nconst match = text => {\n  const t = norm(text);\n  const hit = t && coa.find(r => t.includes(norm(r.Keyword)));\n  return hit ? { account_code: String(hit['Account Code']), category: hit.Category } : { account_code: 'Uncategorized', category: 'Uncategorized' };\n};\nconst safe = s => String(s).replace(/[\\\\/:*?\"<>|]+/g, '-').trim();\n\nreturn split.map((src, i) => {\n  const meta = src.json;\n  const d = parse(textOf(ai[i]?.json));\n  const flags = [];\n  let status, lines = [], codes = [], cats = [];\n  const inv = d && !d.unreadable ? d : {};\n\n  if (!d || d.unreadable === true) {\n    status = 'Manual Entry Required';\n    flags.push(!d ? 'AI response could not be parsed' : 'Document unreadable or not an invoice');\n  } else {\n    const vendorMatch = match(inv.vendor_name);\n    lines = (Array.isArray(inv.line_items) ? inv.line_items : []).map(li => {\n      let m = match(li.description);\n      if (m.account_code === 'Uncategorized') m = vendorMatch;\n      return { ...li, ...m };\n    });\n    const pool = lines.length ? lines : [vendorMatch];\n    codes = [...new Set(pool.map(l => l.account_code))];\n    cats = [...new Set(pool.map(l => l.category))];\n\n    for (const f of ['vendor_name', 'invoice_number', 'invoice_date', 'total_amount'])\n      if (inv[f] === null || inv[f] === undefined || inv[f] === '') flags.push('Missing ' + f);\n    const subtotal = num(inv.subtotal), tax = num(inv.tax) ?? 0, total = num(inv.total_amount);\n    const lineSum = lines.reduce((s, l) => s + (num(l.amount) ?? 0), 0);\n    if (lines.length && subtotal !== null && Math.abs(lineSum - subtotal) > 0.01) flags.push('Line items ' + lineSum.toFixed(2) + ' ≠ subtotal ' + subtotal.toFixed(2));\n    if (subtotal !== null && total !== null && Math.abs(subtotal + tax - total) > 0.01) flags.push('Subtotal + tax ' + (subtotal + tax).toFixed(2) + ' ≠ total ' + total.toFixed(2));\n    if (total !== null && total > AMOUNT_THRESHOLD) flags.push('Total above ' + AMOUNT_THRESHOLD);\n    if (pool.some(l => l.account_code === 'Uncategorized')) flags.push('Uncategorized line item(s)');\n    if (inv.invoice_date) {\n      const dt = new Date(inv.invoice_date), now = new Date();\n      if (isNaN(dt)) flags.push('Invalid invoice date');\n      else if (dt > now) flags.push('Invoice date in the future');\n      else if ((now - dt) / 86400000 > DUPLICATE_WINDOW_DAYS) flags.push('Invoice date older than ' + DUPLICATE_WINDOW_DAYS + ' days');\n    }\n    if (inv.invoice_number && log.some(r => norm(r['Invoice Number']) === norm(inv.invoice_number) && norm(r.Vendor) === norm(inv.vendor_name)))\n      flags.push('Possible duplicate');\n    status = flags.length ? 'Flagged' : 'Ready for Review';\n  }\n\n  const file_name = safe(inv.vendor_name || 'UNKNOWN') + '_' + safe(inv.invoice_number || meta.email_message_id) + '_' + safe(inv.invoice_date || meta.received_date.slice(0, 10)) + '.pdf';\n  return {\n    json: {\n      reviewer_email: REVIEWER_EMAIL,\n      received_date: meta.received_date,\n      vendor_name: inv.vendor_name ?? null,\n      vendor_email: inv.vendor_email ?? meta.sender_email ?? null,\n      invoice_number: inv.invoice_number ?? null,\n      invoice_date: inv.invoice_date ?? null,\n      due_date: inv.due_date ?? null,\n      currency: inv.currency ?? null,\n      subtotal: num(inv.subtotal), tax: num(inv.tax), total_amount: num(inv.total_amount),\n      account_code: codes.join(', '), category: cats.join(', '),\n      line_items: JSON.stringify(lines),\n      status, flags: flags.join('; '), flags_list: flags,\n      email_message_id: meta.email_message_id, subject: meta.subject, file_name\n    },\n    binary: { invoice: src.binary.invoice },\n    pairedItem: { item: i }\n  };\n});"
+      }
+    },
+    {
+      "id": "2704847d-f437-41ad-a6c9-bfb4583f513b",
+      "name": "Upload PDF",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        1560,
+        300
+      ],
+      "parameters": {
+        "name": "={{ $json.file_name }}",
+        "driveId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "My Drive"
+        },
+        "folderId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_INVOICES_FOLDER_ID"
+        },
+        "inputDataFieldName": "invoice",
+        "options": {}
+      },
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Drive - PLACEHOLDER"
+        }
+      }
+    },
+    {
+      "id": "58222b1f-9481-4080-9ee7-b3c695986e79",
+      "name": "Append to Invoice Log",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1820,
+        300
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Invoice Log"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Received Date": "={{ $('Categorize, Validate & Build Record').item.json.received_date }}",
+            "Vendor": "={{ $('Categorize, Validate & Build Record').item.json.vendor_name }}",
+            "Vendor Email": "={{ $('Categorize, Validate & Build Record').item.json.vendor_email }}",
+            "Invoice Number": "={{ $('Categorize, Validate & Build Record').item.json.invoice_number }}",
+            "Invoice Date": "={{ $('Categorize, Validate & Build Record').item.json.invoice_date }}",
+            "Due Date": "={{ $('Categorize, Validate & Build Record').item.json.due_date }}",
+            "Currency": "={{ $('Categorize, Validate & Build Record').item.json.currency }}",
+            "Subtotal": "={{ $('Categorize, Validate & Build Record').item.json.subtotal }}",
+            "Tax": "={{ $('Categorize, Validate & Build Record').item.json.tax }}",
+            "Total": "={{ $('Categorize, Validate & Build Record').item.json.total_amount }}",
+            "Account Code": "={{ $('Categorize, Validate & Build Record').item.json.account_code }}",
+            "Category": "={{ $('Categorize, Validate & Build Record').item.json.category }}",
+            "Line Items": "={{ $('Categorize, Validate & Build Record').item.json.line_items }}",
+            "Status": "={{ $('Categorize, Validate & Build Record').item.json.status }}",
+            "Flags": "={{ $('Categorize, Validate & Build Record').item.json.flags }}",
+            "Drive Link": "={{ $json.webViewLink || ('https://drive.google.com/file/d/' + $json.id + '/view') }}",
+            "Email Message ID": "={{ $('Categorize, Validate & Build Record').item.json.email_message_id }}",
+            "Reviewed By": "",
+            "Reviewed Date": ""
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Received Date",
+              "displayName": "Received Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Vendor",
+              "displayName": "Vendor",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Vendor Email",
+              "displayName": "Vendor Email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Invoice Number",
+              "displayName": "Invoice Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Invoice Date",
+              "displayName": "Invoice Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Due Date",
+              "displayName": "Due Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Currency",
+              "displayName": "Currency",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Subtotal",
+              "displayName": "Subtotal",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Tax",
+              "displayName": "Tax",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Total",
+              "displayName": "Total",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Account Code",
+              "displayName": "Account Code",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Category",
+              "displayName": "Category",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Line Items",
+              "displayName": "Line Items",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Flags",
+              "displayName": "Flags",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Drive Link",
+              "displayName": "Drive Link",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Email Message ID",
+              "displayName": "Email Message ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Reviewed By",
+              "displayName": "Reviewed By",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Reviewed Date",
+              "displayName": "Reviewed Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Sheets - PLACEHOLDER"
+        }
+      }
+    },
+    {
+      "id": "683c30d9-2476-40e9-80ee-34e234528335",
+      "name": "Needs Attention",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2080,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "4debf437-a466-43c1-a782-590e224b0d19",
+              "leftValue": "={{ $('Categorize, Validate & Build Record').item.json.status }}",
+              "rightValue": "Ready for Review",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "9d4d5b72-33f8-47f6-9b05-fe65c364daab",
+      "name": "Send Alert",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2340,
+        500
+      ],
+      "parameters": {
+        "sendTo": "={{ $('Categorize, Validate & Build Record').item.json.reviewer_email }}",
+        "subject": "=⚠️ {{ $('Categorize, Validate & Build Record').item.json.status }}: {{ $('Categorize, Validate & Build Record').item.json.vendor_name || 'Unknown vendor' }} – {{ $('Categorize, Validate & Build Record').item.json.invoice_number || 'no invoice number' }}",
+        "emailType": "html",
+        "message": "=<p><b>Status:</b> {{ $('Categorize, Validate & Build Record').item.json.status }}</p><p><b>Flags:</b></p><ul>{{ $('Categorize, Validate & Build Record').item.json.flags_list.map(f => '<li>' + f + '</li>').join('') }}</ul><p><b>Total:</b> {{ $('Categorize, Validate & Build Record').item.json.currency || '' }} {{ $('Categorize, Validate & Build Record').item.json.total_amount ?? 'n/a' }}<br><b>From:</b> {{ $('Categorize, Validate & Build Record').item.json.vendor_email }}<br><b>Email subject:</b> {{ $('Categorize, Validate & Build Record').item.json.subject }}</p><p><a href=\"{{ $('Upload PDF').item.json.webViewLink || ('https://drive.google.com/file/d/' + $('Upload PDF').item.json.id + '/view') }}\">Open the PDF in Drive</a></p>",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Gmail - PLACEHOLDER"
+        }
+      }
+    },
+    {
+      "id": "21f65041-a313-4586-a921-52fc7e03ec00",
+      "name": "Add Label",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2600,
+        300
+      ],
+      "parameters": {
+        "operation": "addLabels",
+        "messageId": "={{ $('Categorize, Validate & Build Record').item.json.email_message_id }}",
+        "labelIds": [
+          "YOUR_invoices-processed_LABEL_ID"
+        ]
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Gmail - PLACEHOLDER"
+        }
+      }
+    },
+    {
+      "id": "660115a0-5c03-44ad-b938-42ca898572e5",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        800
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 8
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "7a1d228e-8e70-4a34-ac6c-0f81a6bba49b",
+      "name": "Read Ready for Review",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        260,
+        800
+      ],
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Invoice Log"
+        },
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "Status",
+              "lookupValue": "Ready for Review"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Sheets - PLACEHOLDER"
+        }
+      }
+    },
+    {
+      "id": "d91983b4-c89b-4460-b79b-a20d96b76c48",
+      "name": "Send Digest",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        520,
+        800
+      ],
+      "parameters": {
+        "sendTo": "reviewer@yourcompany.com",
+        "subject": "=Invoices ready for review: {{ $input.all().length }}",
+        "emailType": "html",
+        "message": "={{ (() => {\n  const rows = $input.all().map(i => i.json);\n  const total = rows.reduce((s, r) => s + (Number(r.Total) || 0), 0);\n  const esc = v => String(v ?? '').replace(/[&<>]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[ch]));\n  return '<p>Good morning,</p><p><b>' + rows.length + '</b> invoice(s) are ready for review. Total value: <b>' + total.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '</b></p>'\n    + '<table border=\"1\" cellpadding=\"6\" cellspacing=\"0\" style=\"border-collapse:collapse\"><tr><th>Vendor</th><th>Invoice Number</th><th>Total</th><th>Category</th></tr>'\n    + rows.map(r => '<tr><td>' + esc(r.Vendor) + '</td><td>' + esc(r['Invoice Number']) + '</td><td style=\"text-align:right\">' + esc(r.Currency) + ' ' + esc(r.Total) + '</td><td>' + esc(r.Category) + '</td></tr>').join('')\n    + '</table>';\n})() }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Gmail - PLACEHOLDER"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "0a5f7fe2-177e-4f48-8da4-f77ffa770894",
+      "name": "Intake",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        40
+      ],
+      "parameters": {
+        "content": "### Intake\n**Gmail Trigger** polls every 5 min for invoice/bill/receipt emails with PDFs that are not yet labelled *invoices-processed*. **Split Attachments** makes one item per PDF (binary = \"invoice\") and keeps message ID, sender, subject and date.",
+        "width": 540,
+        "height": 230,
+        "color": 7
+      }
+    },
+    {
+      "id": "bb2d53ef-4341-4d9f-847f-f6d65626bca0",
+      "name": "Extraction",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        500,
+        40
+      ],
+      "parameters": {
+        "content": "### Extraction\n**Analyze Document** sends the PDF straight to Claude and gets back invoice JSON. Nulls instead of guesses; returns *unreadable* for scans it cannot read. Retries 3x, 5 s apart.",
+        "width": 250,
+        "height": 230,
+        "color": 6
+      }
+    },
+    {
+      "id": "00485631-0f33-458c-b562-11bdec1b3a81",
+      "name": "Validation",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        770,
+        40
+      ],
+      "parameters": {
+        "content": "### Validation\nReads **Chart of Accounts** and **Invoice Log** once per run. **Categorize, Validate & Build Record** matches account codes, checks missing fields, math, threshold, dates, duplicates, then sets status: *Manual Entry Required*, *Flagged* or *Ready for Review*. Settings (REVIEWER_EMAIL, AMOUNT_THRESHOLD, DUPLICATE_WINDOW_DAYS) are at the top of the code.",
+        "width": 730,
+        "height": 230,
+        "color": 4
+      }
+    },
+    {
+      "id": "1493bd09-ee01-4d5f-8413-57f9e6fb051f",
+      "name": "Output",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1520,
+        40
+      ],
+      "parameters": {
+        "content": "### Output\n**Upload PDF** to the Invoices folder, **Append to Invoice Log** (19 columns), then **Needs Attention**: anything not *Ready for Review* triggers **Send Alert** to the reviewer. Every email gets the **invoices-processed** label so it is never picked up again.",
+        "width": 1220,
+        "height": 230,
+        "color": 5
+      }
+    },
+    {
+      "id": "e223488a-2a46-4e8d-875c-768cf4c886c3",
+      "name": "Digest",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        560
+      ],
+      "parameters": {
+        "content": "### Daily Digest (08:00 Africa/Lagos)\nReads all *Ready for Review* rows and sends one email with the count, total value and a table of Vendor, Invoice Number, Total, Category. No email on days with nothing to review.",
+        "width": 820,
+        "height": 200,
+        "color": 3
+      }
+    }
+  ],
+  "connections": {
+    "Gmail Trigger": {
+      "main": [
+        [
+          {
+            "node": "Split Attachments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Attachments": {
+      "main": [
+        [
+          {
+            "node": "Analyze Document",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyze Document": {
+      "main": [
+        [
+          {
+            "node": "Read Chart of Accounts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Chart of Accounts": {
+      "main": [
+        [
+          {
+            "node": "Read Invoice Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Invoice Log": {
+      "main": [
+        [
+          {
+            "node": "Categorize, Validate & Build Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Categorize, Validate & Build Record": {
+      "main": [
+        [
+          {
+            "node": "Upload PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload PDF": {
+      "main": [
+        [
+          {
+            "node": "Append to Invoice Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append to Invoice Log": {
+      "main": [
+        [
+          {
+            "node": "Needs Attention",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Attention": {
+      "main": [
+        [
+          {
+            "node": "Send Alert",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Add Label",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Add Label",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Read Ready for Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Ready for Review": {
+      "main": [
+        [
+          {
+            "node": "Send Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Lagos",
+    "errorWorkflow": "YOUR_ERROR_HANDLER_WORKFLOW_ID"
+  },
+  "pinData": {}
+}
