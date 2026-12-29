@@ -19,10 +19,13 @@ Finance teams spend hours copying vendor invoices from email into spreadsheets o
 2. **Split Attachments**: one item per PDF, so emails with several invoices are handled one by one.
 
 **Extraction**
+
 3. **Analyze Document (Claude)**: reads the PDF directly and returns JSON: vendor, invoice number, dates, currency, subtotal, tax, total and line items. It returns `null` instead of guessing, and marks unreadable documents. It tries 3 times. If one PDF still fails, it's marked **Manual Entry Required** and the rest carry on.
 
 **Validation**
-4. **Read Chart of Accounts** and 5. **Read Invoice Log**: loaded once per run.
+
+4. **Read Chart of Accounts**: loaded once per run.
+5. **Read Invoice Log**: loaded once per run.
 6. **Categorize, Validate & Build Record**: assigns account codes and categories by keyword, then flags:
    - missing vendor, invoice number, date or total
    - line items that don't add up to the subtotal, or subtotal + tax that doesn't equal the total
@@ -34,12 +37,15 @@ Finance teams spend hours copying vendor invoices from email into spreadsheets o
    Each invoice gets a status: **Ready for Review**, **Flagged** or **Manual Entry Required**.
 
 **Output**
+
 7. **Upload PDF**: archives the original to Google Drive as `Vendor_InvoiceNumber_Date.pdf`. If that fails, the invoice is still logged and flagged.
 8. **Append to Invoice Log**: one row per invoice (19 columns, with Reviewed By / Reviewed Date for the approver).
-9. **Needs Attention** → 10. **Send Alert**: anything not Ready for Review emails the reviewer immediately, with the flags, total and Drive link.
+9. **Needs Attention**: picks out anything not Ready for Review.
+10. **Send Alert**: emails the reviewer about it immediately, with the flags, total and Drive link.
 11. **Add Label**: labels the email `invoices-processed` so it's never handled twice.
 
 **Daily Digest**
+
 12–14. Every day at 08:00 (Africa/Lagos), one email summarises all invoices waiting for review: count, total value and a table.
 
 **Error handling**: a separate Error Trigger workflow emails the admin with the workflow name, the failed step, what went wrong and a link to the run.
