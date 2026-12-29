@@ -23,9 +23,9 @@
       ],
       "parameters": {
         "sendTo": "reviewer@yourcompany.com",
-        "subject": "=❌ {{ $json.workflow.name }} failed at {{ $json.execution.lastNodeExecuted }}",
+        "subject": "=⚠️ {{ $json.workflow?.name }}: problem at {{ $json.execution?.lastNodeExecuted || 'the trigger' }}",
         "emailType": "text",
-        "message": "=Workflow: {{ $json.workflow.name }}\nFailed node: {{ $json.execution.lastNodeExecuted }}\nError: {{ $json.execution.error.message }}\nExecution: {{ $json.execution.url }}",
+        "message": "=Workflow: {{ $json.workflow?.name }}\nStep: {{ $json.execution?.lastNodeExecuted || 'Trigger' }}\nWhat went wrong: {{ String($json.execution?.error?.message || $json.trigger?.error?.message || 'No details given').replace(/ \\[line \\d+\\]$/, '') }}\n\n{{ $json.execution?.url ? 'Open the run: ' + $json.execution.url + '\\nOnce the cause is fixed, click Retry there to finish it.' : 'The trigger stopped working, so nothing new is being picked up. Open the workflow in n8n and reconnect the account on its trigger.' }}",
         "options": {
           "appendAttribution": false
         }

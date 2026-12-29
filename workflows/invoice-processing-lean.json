@@ -82,7 +82,8 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
     },
     {
       "id": "f2ae2057-0ace-498b-a4d2-397448f3c528",
@@ -113,7 +114,10 @@
         }
       },
       "executeOnce": true,
-      "alwaysOutputData": true
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
     },
     {
       "id": "4db112f0-193b-4886-9130-8ca7d60ca5b7",
@@ -144,7 +148,10 @@
         }
       },
       "executeOnce": true,
-      "alwaysOutputData": true
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
     },
     {
       "id": "75589af7-c2aa-4fba-b3ea-a3f267dfece8",
@@ -156,7 +163,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "// ===== Settings =====\nconst REVIEWER_EMAIL = 'reviewer@yourcompany.com';\nconst AMOUNT_THRESHOLD = 500000;\nconst DUPLICATE_WINDOW_DAYS = 90;\n// ====================\nconst split = $('Split Attachments').all();\nconst ai = $('Analyze Document').all();\nconst coa = $('Read Chart of Accounts').all().map(i => i.json).filter(r => r.Keyword);\nconst log = $('Read Invoice Log').all().map(i => i.json).filter(r => r['Invoice Number']);\n\nconst norm = s => String(s ?? '').toLowerCase().trim();\nconst num = v => (v === null || v === undefined || v === '' || isNaN(Number(v))) ? null : Number(v);\nconst textOf = j => {\n  if (!j) return '';\n  if (typeof j === 'string') return j;\n  if (Array.isArray(j.content)) return j.content.map(c => c.text || '').join('');\n  if (typeof j.content === 'string') return j.content;\n  return j.text ?? j.output ?? j.message?.content ?? JSON.stringify(j);\n};\nconst parse = raw => {\n  try {\n    let s = String(raw).replace(/```(?:json)?/gi, '').trim();\n    const a = s.indexOf('{'), b = s.lastIndexOf('}');\n    if (a === -1 || b === -1) return null;\n    return JSON.parse(s.slice(a, b + 1));\n  } catch (e) { return null; }\n};\nconst match = text => {\n  const t = norm(text);\n  const hit = t && coa.find(r => t.includes(norm(r.Keyword)));\n  return hit ? { account_code: String(hit['Account Code']), category: hit.Category } : { account_code: 'Uncategorized', category: 'Uncategorized' };\n};\nconst safe = s => String(s).replace(/[\\\\/:*?\"<>|]+/g, '-').trim();\n\nreturn split.map((src, i) => {\n  const meta = src.json;\n  const d = parse(textOf(ai[i]?.json));\n  const flags = [];\n  let status, lines = [], codes = [], cats = [];\n  const inv = d && !d.unreadable ? d : {};\n\n  if (!d || d.unreadable === true) {\n    status = 'Manual Entry Required';\n    flags.push(!d ? 'AI response could not be parsed' : 'Document unreadable or not an invoice');\n  } else {\n    const vendorMatch = match(inv.vendor_name);\n    lines = (Array.isArray(inv.line_items) ? inv.line_items : []).map(li => {\n      let m = match(li.description);\n      if (m.account_code === 'Uncategorized') m = vendorMatch;\n      return { ...li, ...m };\n    });\n    const pool = lines.length ? lines : [vendorMatch];\n    codes = [...new Set(pool.map(l => l.account_code))];\n    cats = [...new Set(pool.map(l => l.category))];\n\n    for (const f of ['vendor_name', 'invoice_number', 'invoice_date', 'total_amount'])\n      if (inv[f] === null || inv[f] === undefined || inv[f] === '') flags.push('Missing ' + f);\n    const subtotal = num(inv.subtotal), tax = num(inv.tax) ?? 0, total = num(inv.total_amount);\n    const lineSum = lines.reduce((s, l) => s + (num(l.amount) ?? 0), 0);\n    if (lines.length && subtotal !== null && Math.abs(lineSum - subtotal) > 0.01) flags.push('Line items ' + lineSum.toFixed(2) + ' ≠ subtotal ' + subtotal.toFixed(2));\n    if (subtotal !== null && total !== null && Math.abs(subtotal + tax - total) > 0.01) flags.push('Subtotal + tax ' + (subtotal + tax).toFixed(2) + ' ≠ total ' + total.toFixed(2));\n    if (total !== null && total > AMOUNT_THRESHOLD) flags.push('Total above ' + AMOUNT_THRESHOLD);\n    if (pool.some(l => l.account_code === 'Uncategorized')) flags.push('Uncategorized line item(s)');\n    if (inv.invoice_date) {\n      const dt = new Date(inv.invoice_date), now = new Date();\n      if (isNaN(dt)) flags.push('Invalid invoice date');\n      else if (dt > now) flags.push('Invoice date in the future');\n      else if ((now - dt) / 86400000 > DUPLICATE_WINDOW_DAYS) flags.push('Invoice date older than ' + DUPLICATE_WINDOW_DAYS + ' days');\n    }\n    if (inv.invoice_number && log.some(r => norm(r['Invoice Number']) === norm(inv.invoice_number) && norm(r.Vendor) === norm(inv.vendor_name)))\n      flags.push('Possible duplicate');\n    status = flags.length ? 'Flagged' : 'Ready for Review';\n  }\n\n  const file_name = safe(inv.vendor_name || 'UNKNOWN') + '_' + safe(inv.invoice_number || meta.email_message_id) + '_' + safe(inv.invoice_date || meta.received_date.slice(0, 10)) + '.pdf';\n  return {\n    json: {\n      reviewer_email: REVIEWER_EMAIL,\n      received_date: meta.received_date,\n      vendor_name: inv.vendor_name ?? null,\n      vendor_email: inv.vendor_email ?? meta.sender_email ?? null,\n      invoice_number: inv.invoice_number ?? null,\n      invoice_date: inv.invoice_date ?? null,\n      due_date: inv.due_date ?? null,\n      currency: inv.currency ?? null,\n      subtotal: num(inv.subtotal), tax: num(inv.tax), total_amount: num(inv.total_amount),\n      account_code: codes.join(', '), category: cats.join(', '),\n      line_items: JSON.stringify(lines),\n      status, flags: flags.join('; '), flags_list: flags,\n      email_message_id: meta.email_message_id, subject: meta.subject, file_name\n    },\n    binary: { invoice: src.binary.invoice },\n    pairedItem: { item: i }\n  };\n});"
+        "jsCode": "// ===== Settings =====\nconst REVIEWER_EMAIL = 'reviewer@yourcompany.com';\nconst AMOUNT_THRESHOLD = 500000;\nconst DUPLICATE_WINDOW_DAYS = 90;\n// ====================\nconst split = $('Split Attachments').all();\nconst ai = $('Analyze Document').all();\nconst coa = $('Read Chart of Accounts').all().map(i => i.json).filter(r => r.Keyword);\nconst log = $('Read Invoice Log').all().map(i => i.json).filter(r => r['Invoice Number']);\n\nconst norm = s => String(s ?? '').toLowerCase().trim();\nconst num = v => (v === null || v === undefined || v === '' || isNaN(Number(v))) ? null : Number(v);\nconst textOf = j => {\n  if (!j) return '';\n  if (typeof j === 'string') return j;\n  if (Array.isArray(j.content)) return j.content.map(c => c.text || '').join('');\n  if (typeof j.content === 'string') return j.content;\n  return j.text ?? j.output ?? j.message?.content ?? JSON.stringify(j);\n};\nconst parse = raw => {\n  try {\n    let s = String(raw).replace(/```(?:json)?/gi, '').trim();\n    const a = s.indexOf('{'), b = s.lastIndexOf('}');\n    if (a === -1 || b === -1) return null;\n    return JSON.parse(s.slice(a, b + 1));\n  } catch (e) { return null; }\n};\nconst match = text => {\n  const t = norm(text);\n  const hit = t && coa.find(r => t.includes(norm(r.Keyword)));\n  return hit ? { account_code: String(hit['Account Code']), category: hit.Category } : { account_code: 'Uncategorized', category: 'Uncategorized' };\n};\nconst safe = s => String(s).replace(/[\\\\/:*?\"<>|]+/g, '-').trim();\n\nconst seen = new Set(); // invoices already handled in this run\nreturn split.map((src, i) => {\n  const meta = src.json;\n  const aiError = ai[i]?.json?.error;\n  const d = aiError ? null : parse(textOf(ai[i]?.json));\n  const flags = [];\n  let status, lines = [], codes = [], cats = [];\n  const inv = d && !d.unreadable ? d : {};\n\n  if (!d || d.unreadable === true) {\n    status = 'Manual Entry Required';\n    flags.push(aiError ? 'AI step failed: ' + (aiError.message || aiError) : !d ? 'AI response could not be parsed' : 'Document unreadable or not an invoice');\n  } else {\n    const vendorMatch = match(inv.vendor_name);\n    lines = (Array.isArray(inv.line_items) ? inv.line_items : []).map(li => {\n      let m = match(li.description);\n      if (m.account_code === 'Uncategorized') m = vendorMatch;\n      return { ...li, ...m };\n    });\n    const pool = lines.length ? lines : [vendorMatch];\n    codes = [...new Set(pool.map(l => l.account_code))];\n    cats = [...new Set(pool.map(l => l.category))];\n\n    for (const f of ['vendor_name', 'invoice_number', 'invoice_date', 'total_amount'])\n      if (inv[f] === null || inv[f] === undefined || inv[f] === '') flags.push('Missing ' + f);\n    const subtotal = num(inv.subtotal), tax = num(inv.tax) ?? 0, total = num(inv.total_amount);\n    const lineSum = lines.reduce((s, l) => s + (num(l.amount) ?? 0), 0);\n    if (lines.length && subtotal !== null && Math.abs(lineSum - subtotal) > 0.01) flags.push('Line items ' + lineSum.toFixed(2) + ' ≠ subtotal ' + subtotal.toFixed(2));\n    if (subtotal !== null && total !== null && Math.abs(subtotal + tax - total) > 0.01) flags.push('Subtotal + tax ' + (subtotal + tax).toFixed(2) + ' ≠ total ' + total.toFixed(2));\n    if (total !== null && total > AMOUNT_THRESHOLD) flags.push('Total above ' + AMOUNT_THRESHOLD);\n    if (pool.some(l => l.account_code === 'Uncategorized')) flags.push('Uncategorized line item(s)');\n    if (inv.invoice_date) {\n      const dt = new Date(inv.invoice_date), now = new Date();\n      if (isNaN(dt)) flags.push('Invalid invoice date');\n      else if (dt > now) flags.push('Invoice date in the future');\n      else if ((now - dt) / 86400000 > DUPLICATE_WINDOW_DAYS) flags.push('Invoice date older than ' + DUPLICATE_WINDOW_DAYS + ' days');\n    }\n    const key = norm(inv.vendor_name) + '|' + norm(inv.invoice_number);\n    if (inv.invoice_number && (seen.has(key) || log.some(r => norm(r['Invoice Number']) === norm(inv.invoice_number) && norm(r.Vendor) === norm(inv.vendor_name))))\n      flags.push('Possible duplicate');\n    seen.add(key);\n    status = flags.length ? 'Flagged' : 'Ready for Review';\n  }\n\n  const file_name = safe(inv.vendor_name || 'UNKNOWN') + '_' + safe(inv.invoice_number || meta.email_message_id) + '_' + safe(inv.invoice_date || meta.received_date.slice(0, 10)) + '.pdf';\n  return {\n    json: {\n      reviewer_email: REVIEWER_EMAIL,\n      received_date: meta.received_date,\n      vendor_name: inv.vendor_name ?? null,\n      vendor_email: inv.vendor_email ?? meta.sender_email ?? null,\n      invoice_number: inv.invoice_number ?? null,\n      invoice_date: inv.invoice_date ?? null,\n      due_date: inv.due_date ?? null,\n      currency: inv.currency ?? null,\n      subtotal: num(inv.subtotal), tax: num(inv.tax), total_amount: num(inv.total_amount),\n      account_code: codes.join(', '), category: cats.join(', '),\n      line_items: JSON.stringify(lines),\n      status, flags: flags.join('; '), flags_list: flags,\n      email_message_id: meta.email_message_id, subject: meta.subject, file_name\n    },\n    binary: { invoice: src.binary.invoice },\n    pairedItem: { item: i }\n  };\n});"
       }
     },
     {
@@ -188,7 +195,8 @@
           "id": "YOUR_CREDENTIAL_ID",
           "name": "Google Drive - PLACEHOLDER"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     },
     {
       "id": "58222b1f-9481-4080-9ee7-b3c695986e79",
@@ -227,9 +235,9 @@
             "Account Code": "={{ $('Categorize, Validate & Build Record').item.json.account_code }}",
             "Category": "={{ $('Categorize, Validate & Build Record').item.json.category }}",
             "Line Items": "={{ $('Categorize, Validate & Build Record').item.json.line_items }}",
-            "Status": "={{ $('Categorize, Validate & Build Record').item.json.status }}",
-            "Flags": "={{ $('Categorize, Validate & Build Record').item.json.flags }}",
-            "Drive Link": "={{ $json.webViewLink || ('https://drive.google.com/file/d/' + $json.id + '/view') }}",
+            "Status": "={{ $json.error && $('Categorize, Validate & Build Record').item.json.status === 'Ready for Review' ? 'Flagged' : $('Categorize, Validate & Build Record').item.json.status }}",
+            "Flags": "={{ [$('Categorize, Validate & Build Record').item.json.flags, $json.error ? 'PDF not saved to Drive' : ''].filter(Boolean).join('; ') }}",
+            "Drive Link": "={{ $json.error ? 'PDF not saved to Drive' : $json.webViewLink || ('https://drive.google.com/file/d/' + $json.id + '/view') }}",
             "Email Message ID": "={{ $('Categorize, Validate & Build Record').item.json.email_message_id }}",
             "Reviewed By": "",
             "Reviewed Date": ""
@@ -438,7 +446,7 @@
           "conditions": [
             {
               "id": "4debf437-a466-43c1-a782-590e224b0d19",
-              "leftValue": "={{ $('Categorize, Validate & Build Record').item.json.status }}",
+              "leftValue": "={{ $('Upload PDF').item.json.error ? 'PDF not saved' : $('Categorize, Validate & Build Record').item.json.status }}",
               "rightValue": "Ready for Review",
               "operator": {
                 "type": "string",
@@ -462,9 +470,9 @@
       ],
       "parameters": {
         "sendTo": "={{ $('Categorize, Validate & Build Record').item.json.reviewer_email }}",
-        "subject": "=⚠️ {{ $('Categorize, Validate & Build Record').item.json.status }}: {{ $('Categorize, Validate & Build Record').item.json.vendor_name || 'Unknown vendor' }} – {{ $('Categorize, Validate & Build Record').item.json.invoice_number || 'no invoice number' }}",
+        "subject": "=⚠️ {{ $('Upload PDF').item.json.error && $('Categorize, Validate & Build Record').item.json.status === 'Ready for Review' ? 'Flagged' : $('Categorize, Validate & Build Record').item.json.status }}: {{ $('Categorize, Validate & Build Record').item.json.vendor_name || 'Unknown vendor' }} – {{ $('Categorize, Validate & Build Record').item.json.invoice_number || 'no invoice number' }}",
         "emailType": "html",
-        "message": "=<p><b>Status:</b> {{ $('Categorize, Validate & Build Record').item.json.status }}</p><p><b>Flags:</b></p><ul>{{ $('Categorize, Validate & Build Record').item.json.flags_list.map(f => '<li>' + f + '</li>').join('') }}</ul><p><b>Total:</b> {{ $('Categorize, Validate & Build Record').item.json.currency || '' }} {{ $('Categorize, Validate & Build Record').item.json.total_amount ?? 'n/a' }}<br><b>From:</b> {{ $('Categorize, Validate & Build Record').item.json.vendor_email }}<br><b>Email subject:</b> {{ $('Categorize, Validate & Build Record').item.json.subject }}</p><p><a href=\"{{ $('Upload PDF').item.json.webViewLink || ('https://drive.google.com/file/d/' + $('Upload PDF').item.json.id + '/view') }}\">Open the PDF in Drive</a></p>",
+        "message": "=<p><b>Status:</b> {{ $('Upload PDF').item.json.error && $('Categorize, Validate & Build Record').item.json.status === 'Ready for Review' ? 'Flagged' : $('Categorize, Validate & Build Record').item.json.status }}</p><p><b>Flags:</b></p><ul>{{ [...$('Categorize, Validate & Build Record').item.json.flags_list, ...($('Upload PDF').item.json.error ? ['PDF not saved to Drive, so open it from the original email'] : [])].map(f => '<li>' + f + '</li>').join('') }}</ul><p><b>Total:</b> {{ $('Categorize, Validate & Build Record').item.json.currency || '' }} {{ $('Categorize, Validate & Build Record').item.json.total_amount ?? 'n/a' }}<br><b>From:</b> {{ $('Categorize, Validate & Build Record').item.json.vendor_email }}<br><b>Email subject:</b> {{ $('Categorize, Validate & Build Record').item.json.subject }}</p>{{ $('Upload PDF').item.json.error ? '' : '<p><a href=\"' + ($('Upload PDF').item.json.webViewLink || 'https://drive.google.com/file/d/' + $('Upload PDF').item.json.id + '/view') + '\">Open the PDF in Drive</a></p>' }}",
         "options": {
           "appendAttribution": false
         }
@@ -554,7 +562,10 @@
           "id": "YOUR_CREDENTIAL_ID",
           "name": "Google Sheets - PLACEHOLDER"
         }
-      }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
     },
     {
       "id": "d91983b4-c89b-4460-b79b-a20d96b76c48",
@@ -608,7 +619,7 @@
         40
       ],
       "parameters": {
-        "content": "### Extraction\n**Analyze Document** sends the PDF straight to Claude and gets back invoice JSON. Nulls instead of guesses; returns *unreadable* for scans it cannot read. Retries 3x, 5 s apart.",
+        "content": "### Extraction\n**Analyze Document** sends the PDF to Claude and gets invoice JSON back. Nulls instead of guesses. Tries 3x. If one PDF still fails, it becomes *Manual Entry Required* and the rest carry on.",
         "width": 250,
         "height": 230,
         "color": 6
@@ -624,7 +635,7 @@
         40
       ],
       "parameters": {
-        "content": "### Validation\nReads **Chart of Accounts** and **Invoice Log** once per run. **Categorize, Validate & Build Record** matches account codes, checks missing fields, math, threshold, dates, duplicates, then sets status: *Manual Entry Required*, *Flagged* or *Ready for Review*. Settings (REVIEWER_EMAIL, AMOUNT_THRESHOLD, DUPLICATE_WINDOW_DAYS) are at the top of the code.",
+        "content": "### Validation\nReads **Chart of Accounts** and **Invoice Log** once per run. **Categorize, Validate & Build Record** matches account codes, checks missing fields, math, threshold, dates, duplicates (in the log or in the same run), then sets status: *Manual Entry Required*, *Flagged* or *Ready for Review*. Settings (REVIEWER_EMAIL, AMOUNT_THRESHOLD, DUPLICATE_WINDOW_DAYS) are at the top of the code.",
         "width": 730,
         "height": 230,
         "color": 4
@@ -640,7 +651,7 @@
         40
       ],
       "parameters": {
-        "content": "### Output\n**Upload PDF** to the Invoices folder, **Append to Invoice Log** (19 columns), then **Needs Attention**: anything not *Ready for Review* triggers **Send Alert** to the reviewer. Every email gets the **invoices-processed** label so it is never picked up again.",
+        "content": "### Output\n**Upload PDF** to the Invoices folder, **Append to Invoice Log** (19 columns; if the PDF could not be saved, the row is still logged and flagged), then **Needs Attention**: anything not *Ready for Review* triggers **Send Alert** to the reviewer. Every email gets the **invoices-processed** label so it is never picked up again.",
         "width": 1220,
         "height": 230,
         "color": 5
