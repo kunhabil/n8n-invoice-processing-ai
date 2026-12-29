@@ -2,7 +2,7 @@
 
 **Vendor invoices arrive by email. This workflow reads them with AI, checks them, files them and logs them, so a person only has to review instead of typing.**
 
-Manual invoice entry: **~15 minutes per invoice**. With this workflow: **~2 minutes**, including human review.
+**The goal: 15 minutes per invoice down to about 2**, including human review.
 
 Built by **Tatkun Habila** with n8n and Anthropic Claude. 14 working nodes, plus a 2-node error handler.
 
@@ -19,7 +19,7 @@ Finance teams spend hours copying vendor invoices from email into spreadsheets o
 2. **Split Attachments**: one item per PDF, so emails with several invoices are handled one by one.
 
 **Extraction**
-3. **Analyze Document (Claude)**: reads the PDF directly and returns JSON: vendor, invoice number, dates, currency, subtotal, tax, total and line items. It returns `null` instead of guessing, and marks unreadable documents. Retries 3 times on failure.
+3. **Analyze Document (Claude)**: reads the PDF directly and returns JSON: vendor, invoice number, dates, currency, subtotal, tax, total and line items. It returns `null` instead of guessing, and marks unreadable documents. It tries 3 times. If one PDF still fails, it's marked **Manual Entry Required** and the rest carry on.
 
 **Validation**
 4. **Read Chart of Accounts** and 5. **Read Invoice Log**: loaded once per run.
@@ -29,12 +29,12 @@ Finance teams spend hours copying vendor invoices from email into spreadsheets o
    - totals above the approval threshold
    - uncategorized line items
    - invoice dates in the future or older than 90 days
-   - possible duplicates (same vendor + invoice number)
+   - possible duplicates (same vendor + invoice number), in the log or in the same run
 
    Each invoice gets a status: **Ready for Review**, **Flagged** or **Manual Entry Required**.
 
 **Output**
-7. **Upload PDF**: archives the original to Google Drive as `Vendor_InvoiceNumber_Date.pdf`.
+7. **Upload PDF**: archives the original to Google Drive as `Vendor_InvoiceNumber_Date.pdf`. If that fails, the invoice is still logged and flagged.
 8. **Append to Invoice Log**: one row per invoice (19 columns, with Reviewed By / Reviewed Date for the approver).
 9. **Needs Attention** → 10. **Send Alert**: anything not Ready for Review emails the reviewer immediately, with the flags, total and Drive link.
 11. **Add Label**: labels the email `invoices-processed` so it's never handled twice.
@@ -42,7 +42,7 @@ Finance teams spend hours copying vendor invoices from email into spreadsheets o
 **Daily Digest**
 12–14. Every day at 08:00 (Africa/Lagos), one email summarises all invoices waiting for review: count, total value and a table.
 
-**Error handling**: a separate Error Trigger workflow emails the admin with the workflow name, failed node and error message.
+**Error handling**: a separate Error Trigger workflow emails the admin with the workflow name, the failed step, what went wrong and a link to the run.
 
 ## Screenshots
 
@@ -84,4 +84,4 @@ Works for any business that receives supplier invoices: accounting firms, clinic
 
 I build AI automation systems for service businesses. Reach out on [LinkedIn](https://www.linkedin.com/in/tatkunhabila) or X [@_CooKun](https://x.com/_CooKun).
 
-More work: [Speed to Lead AI workflow](https://github.com/kunhabil/n8n-speed-to-lead-ai)
+More work: [Speed to Lead AI workflow](https://github.com/kunhabil/n8n-speed-to-lead-ai) · [Lead Follow-Up and Nurture](https://github.com/kunhabil/n8n-lead-follow-up-ai)
